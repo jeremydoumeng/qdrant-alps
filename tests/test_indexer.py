@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import scipy.sparse
 
 from mmore.index.indexer import Indexer, IndexerConfig
 
@@ -41,96 +42,114 @@ def test_index_invocation(mock_from_documents, sample_jsonl):
     mock_indexer_config.collection_name = "test_collection"
     mock_indexer_config.documents_path = str(sample_jsonl)
 
-    # Patch load_config so it returns the mock config
     with patch("mmore.run_index.load_config", return_value=mock_indexer_config):
         index(config_file="fake_config.yml")
     mock_from_documents.assert_called_once()
 
-    # Confirm the correct collection name is passed
-    call_args = mock_from_documents.call_args[1]  # call_args is (args, kwargs)
+    call_args = mock_from_documents.call_args[1]
     assert call_args["collection_name"] == "test_collection"
 
 
-@patch("mmore.index.indexer.MilvusClient")
+def _make_sparse_matrix(n_rows: int = 1, vocab_size: int = 4) -> scipy.sparse.coo_array:
+    """Return a tiny sparse matrix suitable for backend insert tests."""
+    data = np.array([0.5, 0.3], dtype=np.float32)
+    row = np.zeros(2, dtype=np.int32)
+    col = np.array([0, 2], dtype=np.int32)
+    return scipy.sparse.coo_array(
+        (data, (row, col)), shape=(n_rows, vocab_size), dtype=np.float32
+    )
+
+
+@patch("mmore.index.backends.milvus_backend.MilvusClient")
 @patch("mmore.index.indexer.DenseModel.from_config")
 @patch("mmore.index.indexer.SparseModel.from_config")
 def test_indexer_integration(
     mock_sparse_model, mock_dense_model, mock_milvus_client, sample_jsonl
 ):
     """
-    Tests the Indexer class with mocked embeddings & Milvus.
+    Tests the Indexer class with mocked embeddings and a mocked Milvus backend.
     """
     mock_dense_model.return_value.embed_documents.return_value = [
         np.array([0.01, 0.02]),
         np.array([0.03, 0.04]),
     ]
+    mock_dense_model.return_value.embed_query.return_value = [0.0, 0.0]
+
+    # Sparse embed_documents must return one sparse row per document.
+    sparse_row = _make_sparse_matrix(1, 4)
     mock_sparse_model.return_value.embed_documents.return_value = [
-        np.array([0, 1]),
-        np.array([1, 0]),
+        sparse_row,
+        sparse_row,
     ]
 
-    # Mock Milvus
     client_instance = mock_milvus_client.return_value
     client_instance.has_collection.return_value = False
     client_instance.insert.return_value = {"insert_count": 2}
+    client_instance.prepare_index_params.return_value = MagicMock()
+    client_instance.list_collections.return_value = []
 
-    # Build IndexerConfig
-    dense_cfg = MagicMock()
-    sparse_cfg = MagicMock()
-    db_cfg = MagicMock()
-    test_indexer_config = IndexerConfig(
-        dense_model=dense_cfg, sparse_model=sparse_cfg, db=db_cfg
+    from mmore.index.backends.milvus_backend import MilvusBackend
+    from mmore.rag.model.dense.base import DenseModelConfig
+    from mmore.rag.model.sparse.base import SparseModelConfig
+
+    dense_cfg = DenseModelConfig(model_name="debug", is_multimodal=False)
+    sparse_cfg = SparseModelConfig(model_name="splade", is_multimodal=False)
+
+    backend = MilvusBackend.__new__(MilvusBackend)
+    backend.client = client_instance
+
+    indexer = Indexer(
+        dense_model_config=dense_cfg,
+        sparse_model_config=sparse_cfg,
+        backend=backend,
     )
+    docs = MultimodalSample.from_jsonl(str(sample_jsonl))
+    indexer.index_documents(docs, collection_name="test_collection")
 
-    # Load sample documents
-    documents = MultimodalSample.from_jsonl(str(sample_jsonl))
-
-    # Index them
-    Indexer.from_documents(
-        config=test_indexer_config,
-        documents=documents,
-        collection_name="test_collection",
-        batch_size=2,
-    )
-
-    # Verify the client did what we expect
     assert client_instance.create_collection.called, (
         "Should create collection if it does not exist"
     )
-    assert client_instance.insert.called, "Should insert documents into Milvus"
+    assert client_instance.insert.called, "Should insert documents into the backend"
 
 
-@patch("mmore.index.indexer.MilvusClient")
-def test_index_documents_error(mock_milvus_client, sample_jsonl):
+@patch("mmore.index.backends.milvus_backend.MilvusClient")
+@patch("mmore.index.indexer.DenseModel.from_config")
+@patch("mmore.index.indexer.SparseModel.from_config")
+def test_index_documents_error(
+    mock_sparse_model, mock_dense_model, mock_milvus_client, sample_jsonl
+):
     """
     Tests that an exception is raised if insertion fails.
     """
-    # Mock Milvus
+    mock_dense_model.return_value.embed_documents.return_value = [
+        np.array([0.01, 0.02])
+    ]
+    mock_dense_model.return_value.embed_query.return_value = [0.0, 0.0]
+
+    sparse_row = _make_sparse_matrix(1, 4)
+    mock_sparse_model.return_value.embed_documents.return_value = [sparse_row]
+
     client_instance = mock_milvus_client.return_value
     client_instance.has_collection.return_value = False
     client_instance.insert.side_effect = Exception("Insertion error")
+    client_instance.prepare_index_params.return_value = MagicMock()
 
-    # Minimal config
-    test_indexer_config = IndexerConfig(
-        dense_model=MagicMock(), sparse_model=MagicMock()
+    from mmore.index.backends.milvus_backend import MilvusBackend
+    from mmore.rag.model.dense.base import DenseModelConfig
+    from mmore.rag.model.sparse.base import SparseModelConfig
+
+    dense_cfg = DenseModelConfig(model_name="debug", is_multimodal=False)
+    sparse_cfg = SparseModelConfig(model_name="splade", is_multimodal=False)
+
+    backend = MilvusBackend.__new__(MilvusBackend)
+    backend.client = client_instance
+
+    indexer = Indexer(
+        dense_model_config=dense_cfg,
+        sparse_model_config=sparse_cfg,
+        backend=backend,
     )
+    docs = MultimodalSample.from_jsonl(str(sample_jsonl))[:1]
 
-    # Patch the embeddings to return arrays
-    with (
-        patch("mmore.index.indexer.DenseModel.from_config") as mock_dense_model,
-        patch("mmore.index.indexer.SparseModel.from_config") as mock_sparse_model,
-    ):
-        mock_dense_model.return_value.embed_documents.return_value = [
-            np.array([0.01, 0.02])
-        ]
-        mock_sparse_model.return_value.embed_documents.return_value = [np.array([0, 1])]
-
-        indexer = Indexer(
-            dense_model_config=test_indexer_config.dense_model,
-            sparse_model_config=test_indexer_config.sparse_model,
-            client=client_instance,
-        )
-        docs = MultimodalSample.from_jsonl(str(sample_jsonl))[:1]
-
-        with pytest.raises(Exception, match="Insertion error"):
-            indexer.index_documents(docs)
+    with pytest.raises(Exception, match="Insertion error"):
+        indexer.index_documents(docs)

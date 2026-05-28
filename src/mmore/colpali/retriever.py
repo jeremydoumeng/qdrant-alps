@@ -24,7 +24,16 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ColPaliRetrieverConfig:
-    """Configuration for ColPali retriever."""
+    """Configuration for ColPali retriever.
+
+    ``backend`` selects the storage backend:
+
+    * ``"milvus"`` (default) — uses :class:`MilvusColpaliManager`, the legacy
+      one-row-per-token implementation. Requires milvus-lite (x86_64 only).
+    * ``"qdrant"`` — uses :class:`QdrantColpaliManager`, native multi-vector
+      backend with server-side MAX_SIM. ARM64-safe; ``db_path`` may be a
+      filesystem path (local mode) or an ``http(s)://`` URL (server mode).
+    """
 
     db_path: str = "./milvus_data"
     collection_name: str = "pdf_pages"
@@ -34,6 +43,7 @@ class ColPaliRetrieverConfig:
     max_workers: int = 4
     metric_type: str = "IP"
     text_parquet_path: Optional[str] = None
+    backend: str = "milvus"
 
 
 def get_device() -> str:
@@ -133,7 +143,7 @@ class ColPaliRetriever(BaseRetriever):
 
     model: Any
     processor: Any
-    manager: MilvusColpaliManager
+    manager: Any  # MilvusColpaliManager or QdrantColpaliManager
     config: ColPaliRetrieverConfig
     text_map: Optional[Dict[tuple, str]]
 
@@ -231,14 +241,31 @@ class ColPaliRetriever(BaseRetriever):
         device = get_device()
         model, processor = load_model(config.model_name, device)
 
-        # Initialize manager
-        manager = MilvusColpaliManager(
-            db_path=config.db_path,
-            collection_name=config.collection_name,
-            dim=config.dim,
-            metric_type=config.metric_type,
-            create_collection=False,
-        )
+        # Initialize manager — dispatch on backend
+        backend = config.backend.lower()
+        if backend == "milvus":
+            manager = MilvusColpaliManager(
+                db_path=config.db_path,
+                collection_name=config.collection_name,
+                dim=config.dim,
+                metric_type=config.metric_type,
+                create_collection=False,
+            )
+        elif backend == "qdrant":
+            from .qdrantcolpali import QdrantColpaliManager
+
+            manager = QdrantColpaliManager(
+                db_path=config.db_path,
+                collection_name=config.collection_name,
+                dim=config.dim,
+                metric_type=config.metric_type,
+                create_collection=False,
+            )
+        else:
+            raise ValueError(
+                f"Unknown ColPali backend {config.backend!r}. "
+                "Valid values: 'milvus' (default), 'qdrant'."
+            )
 
         # Load text mapping
         text_map = load_text_mapping(config.text_parquet_path)

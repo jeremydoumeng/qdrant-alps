@@ -1,5 +1,5 @@
 """
-Vector database retriever using Milvus for efficient similarity search.
+Vector database retriever using a pluggable backend for efficient similarity search.
 Works in conjunction with the Indexer class for document retrieval.
 """
 
@@ -8,18 +8,18 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Tuple, cast, get_args
 
 import torch
-from langchain_community.utilities import DuckDuckGoSearchAPIWrapper
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.retrievers import BaseRetriever
 from langchain_milvus.utils.sparse import BaseSparseEmbedding
-from pymilvus import AnnSearchRequest, MilvusClient, WeightedRanker
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 from transformers.modeling_utils import PreTrainedModel
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from ..index.indexer import DBConfig, get_model_from_index
+from ..index.backends import get_backend
+from ..index.backends.base import Hit, VectorBackend
+from ..index.indexer import DBConfig
 from ..utils import load_config
 from .model.dense.base import DenseModel, DenseModelConfig
 from .model.sparse.base import SparseModel, SparseModelConfig
@@ -38,11 +38,11 @@ class RetrieverConfig:
 
 
 class Retriever(BaseRetriever):
-    """Handles similarity-based document retrieval from Milvus."""
+    """Handles similarity-based document retrieval via the VectorBackend protocol."""
 
     dense_model: Embeddings
     sparse_model: BaseSparseEmbedding
-    client: MilvusClient
+    backend: VectorBackend
     hybrid_search_weight: float
     k: int
     use_web: bool
@@ -51,38 +51,47 @@ class Retriever(BaseRetriever):
 
     _search_types = Literal["dense", "sparse", "hybrid"]
 
+    # Preserve original weight mapping (keys match the search_type argument).
+    # Note: "dense" maps to weight=0 and "sparse" to weight=1 — this is the
+    # original behaviour and is intentionally left unchanged.
     _search_weights = {"dense": 0, "sparse": 1}
 
     @classmethod
-    def from_config(cls, config: str | RetrieverConfig):
+    def from_config(cls, config: str | RetrieverConfig) -> "Retriever":
         if isinstance(config, str):
             config = load_config(config, RetrieverConfig)
 
-        # Init the client
-        client = MilvusClient(uri=config.db.uri, db_name=config.db.name)
+        backend = get_backend(config.db)
 
-        if not client.has_collection(config.collection_name):
+        if not backend.has_collection(config.collection_name):
             raise ValueError(
-                f"The Milvus database has not been initialized yet / does not have a collection {config.collection_name}. "
-                "Ensure the path is valid with a database that was already populated with the indexer."
+                f"The vector database has not been initialised yet / does not have "
+                f"a collection '{config.collection_name}'. "
+                "Ensure the path is valid and was already populated by the indexer."
             )
 
-        # Init models
+        models = backend.describe_models(config.collection_name)
+
         dense_model_config = cast(
             DenseModelConfig,
-            get_model_from_index(client, "dense_embedding", config.collection_name),
+            DenseModelConfig(
+                model_name=models["dense"]["model_name"],
+                is_multimodal=models["dense"].get("is_multimodal", False),
+            ),
         )
         dense_model = DenseModel.from_config(dense_model_config)
         logger.info(f"Loaded dense model: {dense_model_config}")
 
         sparse_model_config = cast(
             SparseModelConfig,
-            get_model_from_index(client, "sparse_embedding", config.collection_name),
+            SparseModelConfig(
+                model_name=models["sparse"]["model_name"],
+                is_multimodal=models["sparse"].get("is_multimodal", False),
+            ),
         )
         sparse_model = SparseModel.from_config(sparse_model_config)
         logger.info(f"Loaded sparse model: {sparse_model_config}")
 
-        # Load reranker from Hugging Face
         if config.reranker_model_name:
             device = (
                 "cuda"
@@ -97,7 +106,6 @@ class Retriever(BaseRetriever):
             reranker_model = AutoModelForSequenceClassification.from_pretrained(
                 config.reranker_model_name
             ).to(device)
-
             logger.info(f"Loaded reranker model: {config.reranker_model_name}")
         else:
             reranker_model = reranker_tokenizer = None
@@ -105,7 +113,7 @@ class Retriever(BaseRetriever):
         return cls(
             dense_model=dense_model,
             sparse_model=sparse_model,
-            client=client,
+            backend=backend,
             hybrid_search_weight=config.hybrid_search_weight,
             k=config.k,
             use_web=config.use_web,
@@ -115,11 +123,10 @@ class Retriever(BaseRetriever):
 
     def compute_query_embeddings(
         self, query: str
-    ) -> Tuple[List[List[float]], List[Dict[int, float]]]:
+    ) -> Tuple[List[float], Dict[int, float]]:
         """Compute both dense and sparse embeddings for the query."""
-        dense_embedding = [self.dense_model.embed_query(query)]
-        sparse_embedding = [self.sparse_model.embed_query(query)]
-
+        dense_embedding: List[float] = self.dense_model.embed_query(query)
+        sparse_embedding: Dict[int, float] = self.sparse_model.embed_query(query)
         return dense_embedding, sparse_embedding
 
     def retrieve(
@@ -127,145 +134,98 @@ class Retriever(BaseRetriever):
         query: str,
         collection_name: str = "my_docs",
         partition_names: Optional[List[str]] = None,
-        min_score: float = -1.0,  # -1.0 is the minimum possible score anyway
+        min_score: float = -1.0,
         k: int = 1,
-        output_fields: List[str] = ["text", "paragraph_positions"],
-        search_type: str = "hybrid",  # Options: "dense", "sparse", "hybrid"
-        document_ids: List[str] = [],  # Optional: candidate doc IDs to restrict search
+        output_fields: List[str] = ["text", "paragraph_positions"],  # noqa: B006
+        search_type: str = "hybrid",
+        document_ids: List[str] = [],  # noqa: B006
     ) -> List[Dict[str, Any]]:
         """
         Retrieve top-k similar documents for a given query.
 
-        This method computes dense and sparse query embeddings and builds two separate search requests (one for dense and one for sparse). If candidate document IDs are provided, a filter expression is attacked to both search requests to restrict the search to those documents only.
+        Returns a list of result dicts in the same format as before:
+        ``{"id": ..., "distance": ..., "entity": {"text": ..., ...}}``.
 
-        Args:
-            query: Search query string
-            collection_name: the Milvus collection to search in
-            partition_names: Specific partitions within the collection
-            min_score: Minimal similarity score
-            k: Number of documents to retrieve
-            output_fields: Fields to return in results
-            search_type: Type of search to perform ("dense", "sparse", or "hybrid")
-            document_ids: Candidate document Ids to filter the search
-
-        Returns:
-            The raw search results (a nested list of dictionaries) returned by Milvus
+        Parameters
+        ----------
+        query:
+            Search query string.
+        collection_name:
+            Name of the collection to search in.
+        partition_names:
+            Restrict search to these logical partitions (optional).
+        min_score:
+            Minimum similarity score threshold.
+        k:
+            Number of documents to return.
+        output_fields:
+            Fields to include (kept for API compatibility; the backend
+            always returns text and all stored metadata).
+        search_type:
+            One of ``"dense"``, ``"sparse"``, or ``"hybrid"``.
+        document_ids:
+            Candidate document IDs to restrict the search to.
         """
         if k == 0:
             return []
 
         assert search_type in get_args(self._search_types), (
-            f"Invalid search_type: {search_type}. Must be 'dense', 'sparse', or 'hybrid'"
+            f"Invalid search_type: {search_type!r}. "
+            "Must be 'dense', 'sparse', or 'hybrid'."
         )
-        search_weight = self._search_weights.get(search_type, self.hybrid_search_weight)
 
-        # Combute both dense and sparse embeddings for the query
-        dense_embedding, sparse_embedding = self.compute_query_embeddings(query)
+        weight = self._search_weights.get(search_type, self.hybrid_search_weight)
 
-        # Build a filter expression if candidate document IDs are provided.
-        # The expression will restrict the search to documents with Ids in the given list
+        dense_emb, sparse_emb = self.compute_query_embeddings(query)
+
+        filter_expr: Optional[str] = None
         if document_ids:
-            # Create a comme-seperated string of quoted document IDs
             ids_str = ",".join(f'"{d}"' for d in document_ids)
-            expr = f"document_id in [{ids_str}]"
-        else:
-            # No filtering if doc_ids is not provided
-            expr = None
+            filter_expr = f"document_id in [{ids_str}]"
 
-        # Prepare the search request for the dense embeddings
-        # This request searches within the "dense_embedding" field using cosine similarity
-        search_param_1 = {
-            "data": dense_embedding,  # Query vector
-            "anns_field": "dense_embedding",  # Field to search in
-            "param": {
-                "metric_type": "COSINE",  # This parameter value must be identical to the one used in the collection schema
-                "params": {"nprobe": 10},
-            },
-            "limit": k,
-            "expr": expr,
-        }
-
-        # Attach the filtering expression if available
-        if expr is not None:
-            search_param_1["expr"] = expr
-
-        # Prepare the search request for the sparse embeddings.
-        # This request searches within the "sparse_embedding" field using the inner product (IP)
-        search_param_2 = {
-            "data": sparse_embedding,  # Query vector
-            "anns_field": "sparse_embedding",  # Field to search in
-            "param": {
-                "metric_type": "IP",  # This parameter value must be identical to the one used in the collection schema
-                "params": {"nprobe": 10},
-            },
-            "limit": k,
-            "expr": expr,
-        }
-
-        # Attach the filtering expression if available
-        if expr is not None:
-            search_param_2["expr"] = expr
-
-        # Create AnnSearchRequest objects from the parameter dictionaries
-        request_1 = AnnSearchRequest(**search_param_1)
-        request_2 = AnnSearchRequest(**search_param_2)
-
-        # Call the Milvus hybrid_search to perform both searches and then rerank results.
-        # The WeightedRanker combined the scores from the dense and sparse searches
-        res = self.client.hybrid_search(
-            reqs=[request_1, request_2],  # List of AnnSearchRequests
-            ranker=WeightedRanker(
-                search_weight, 1 - search_weight
-            ),  # Reranking strategy
-            limit=k,
-            output_fields=output_fields,
-            collection_name=collection_name,
+        hits: List[Hit] = self.backend.search(
+            name=collection_name,
+            dense_query=dense_emb,
+            sparse_query=sparse_emb,
+            k=k,
+            weight=weight,
+            filter=filter_expr,
             partition_names=partition_names,
         )
 
-        # Apply the threshold of min_score
-        return list(
-            filter(lambda x: x["distance"] >= min_score, res[0])
-        )  # 0 because there is only one query
+        # Convert Hit objects to the dict format callers expect.
+        def _to_dict(h: Hit) -> Dict[str, Any]:
+            return {
+                "id": h.id,
+                "distance": h.score,
+                "entity": {"text": h.text, **h.metadata},
+            }
+
+        return [_to_dict(h) for h in hits if h.score >= min_score]
 
     def batch_retrieve(
         self,
         queries: List[str],
         collection_name: str = "my_docs",
         partition_names: List[str] = [],
-        min_score: float = -1.0,  # -1.0 is the minimum possible score anyway
+        min_score: float = -1.0,
         k: int = 1,
         output_fields: List[str] = ["text", "paragraph_positions"],
         search_type: str = "hybrid",
     ) -> List[List[Dict[str, Any]]]:
-        """
-        Batch retrieve documents for multiple queries.
-
-        Args:
-            queries: List of search query strings
-            collection_name: Name of the collection in which the research has to be done
-            partition_names: Names of the partitions in which the research has to be done
-            min_score: Minimal score of the documents to retrieve
-            k: Number of documents to retrieve per query
-            output_fields: Fields to return in results
-            search_type: Type of search to perform
-
-        Returns:
-            List of results for each query
-        """
-        all_results = []
-        for query in queries:
-            results = self.retrieve(
+        """Batch retrieve documents for multiple queries."""
+        return [
+            self.retrieve(
                 query=query,
                 collection_name=collection_name,
-                partition_names=partition_names,
+                partition_names=partition_names or None,
                 min_score=min_score,
                 k=k,
                 output_fields=output_fields,
                 search_type=search_type,
             )
-            all_results.append(results)
-        return all_results
+            for query in queries
+        ]
 
     def rerank(
         self, query: str, docs: List[Document], batch_size: int = 32
@@ -278,12 +238,8 @@ class Retriever(BaseRetriever):
             return []
 
         scores = []
-
-        # Process documents in batches
         for i in range(0, len(docs), batch_size):
             batch_docs = docs[i : i + batch_size]
-
-            # Prepare query-doc pairs for the batch
             inputs = self.reranker_tokenizer(
                 [query] * len(batch_docs),
                 [doc.page_content for doc in batch_docs],
@@ -291,19 +247,11 @@ class Retriever(BaseRetriever):
                 padding=True,
                 truncation=True,
             ).to(self.reranker_model.device)
-
-            # Forward pass on the batch
             with torch.no_grad():
-                logits = self.reranker_model(**inputs).logits.squeeze(
-                    -1
-                )  # shape: (batch,)
-
-            # Collect scores for this batch
+                logits = self.reranker_model(**inputs).logits.squeeze(-1)
             scores.extend((doc, score.item()) for doc, score in zip(batch_docs, logits))
 
-        # Sort docs by score in descending order
-        reranked = [doc for doc, _ in sorted(scores, key=lambda x: x[1], reverse=True)]
-        return reranked
+        return [doc for doc, _ in sorted(scores, key=lambda x: x[1], reverse=True)]
 
     def _get_relevant_documents(
         self,
@@ -312,7 +260,7 @@ class Retriever(BaseRetriever):
         run_manager: CallbackManagerForRetrieverRun,
         **kwargs: Any,
     ) -> List[Document]:
-        """Retrieve relevant documents from Milvus. This is necessary for compatibility with LangChain."""
+        """Retrieve relevant documents. Required for LangChain compatibility."""
 
         if isinstance(query, str):
             query_input: str = query
@@ -321,10 +269,9 @@ class Retriever(BaseRetriever):
         else:
             if "input" not in query:
                 raise ValueError("Missing query input")
-
-            query_input: str = query["input"]
-            collection_name: str = query.get("collection_name", "my_docs")
-            document_ids: List[str] = query.get("document_ids", [])
+            query_input = query["input"]
+            collection_name = query.get("collection_name", "my_docs")
+            document_ids = query.get("document_ids", [])
 
         partition_names: Optional[List[str]] = kwargs.get("partition_names", None)
         min_score: float = kwargs.get("min_score", -1.0)
@@ -367,7 +314,6 @@ class Retriever(BaseRetriever):
         else:
             docs = parse_results(results)
 
-        # Apply reranker
         if self.reranker_model:
             docs = self.rerank(query_input, docs)
 
@@ -377,6 +323,7 @@ class Retriever(BaseRetriever):
         """Fetch additional context from the web via DuckDuckGo."""
         logger.info("Performing web search...")
         try:
+            from langchain_community.utilities import DuckDuckGoSearchAPIWrapper
             wrapper = DuckDuckGoSearchAPIWrapper()
             results = wrapper.results(query, max_results=max_results)
             return [
@@ -398,40 +345,26 @@ class Retriever(BaseRetriever):
     def get_documents_by_ids(
         self, doc_ids: list[str], collection_name: str = "my_docs"
     ) -> list[Document]:
-        """
-        Fetch documents with the specified IDs from Milvus (if they exist).
-        """
-
-        # If no document IDs are provided, return empty list
+        """Fetch documents with the specified IDs from the vector store."""
         if not doc_ids:
             return []
 
-        # Build a comma-seperated string of document IDs, each wrapped in double quotes
-        # example: if doc_ids = ["doc1", "doc2"],
-        # ids_str becomes '"doc1", "doc2"'
-        # This format is required for querying the "id" PK field in Milvus which is a VARCHAR
         ids_str = ",".join(f'"{d}"' for d in doc_ids)
         expr = f"id in [{ids_str}]"
+        logger.info(f"Querying vector store by expr: {expr}")
 
-        logger.info(f"Querying Milvus by expr: {expr}")
+        results = self.backend.query(collection_name, expr, ["id", "text"])
 
-        results = self.client.query(collection_name, expr, ["id", "text"])
-
-        # If the query returned no results, log a warning
         if not results:
             logger.warning(f"Warning: No documents found for the given IDs: {doc_ids}")
         else:
-            # Extract IDs of retrieved documents.
             found_ids = {row["id"] for row in results}
-            # Determine which requested IDs were not found (if any)
-            missing_ids = [doc_id for doc_id in doc_ids if doc_id not in found_ids]
+            missing_ids = [d for d in doc_ids if d not in found_ids]
             if missing_ids:
                 logger.warning(
                     f"Warning: The following IDs were not found: {missing_ids}"
                 )
 
-        # Convert the returned rows into Document objects
-        # Each document contains the text and metadata
         return [
             Document(page_content=row["text"], metadata={"id": row["id"]})
             for row in results
@@ -441,28 +374,17 @@ class Retriever(BaseRetriever):
         self, collection_name: str, limit: int = 16000
     ) -> List[Dict[str, Any]]:
         """
-        List up to ``limit`` unique files currently stored in the database.
-
-        Note:
-            By default, ``limit`` is 16000. If there are more files than this in the
-            collection, the result will be truncated to at most ``limit`` entries.
-            Callers can provide a larger ``limit`` value (or implement pagination at a
-            higher level) if they need to enumerate more files.
-        Args:
-            collection_name: Name of the Milvus collection to query.
-            limit: Maximum number of records to retrieve from the collection.
+        List up to *limit* unique files currently stored in the database.
         """
-
         try:
-            results = self.client.query(
-                collection_name=collection_name,
+            results = self.backend.query(
+                name=collection_name,
                 filter='document_id != ""',
                 output_fields=["document_id", "filename"],
                 limit=limit,
             )
 
-            # Primary change, as requested
-            id_to_filename = {}
+            id_to_filename: Dict[str, str] = {}
             for res in results:
                 doc_id = res.get("document_id") or res.get("entity", {}).get(
                     "document_id"
@@ -470,11 +392,9 @@ class Retriever(BaseRetriever):
                 fname = res.get("filename") or res.get("entity", {}).get(
                     "filename", "Unknown"
                 )
-
                 if doc_id:
                     id_to_filename[doc_id] = fname
 
-            # list of dictionaries for the API
             return [
                 {"id": doc_id, "filename": fname}
                 for doc_id, fname in id_to_filename.items()

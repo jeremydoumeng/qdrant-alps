@@ -1,35 +1,64 @@
 """
-Simple vector database indexer using Milvus for document storage.
+Simple vector database indexer using a pluggable backend.
 Supports multimodal documents with chunking capabilities.
+
+Backends
+--------
+* ``milvus`` (default) — uses milvus-lite (x86_64 only).
+* ``qdrant``           — uses Qdrant local mode (ARM64-safe).
+  Install with ``pip install mmore[qdrant]``.
+
+Set the backend via the ``db.backend`` key in the IndexerConfig YAML.
 """
 
+import dataclasses
 import logging
 from dataclasses import dataclass, field
 from typing import List, Literal, Optional, cast
 
-import scipy
 from langchain_core.embeddings import Embeddings
 from langchain_milvus.utils.sparse import BaseSparseEmbedding
-from pymilvus import CollectionSchema, DataType, FieldSchema, MilvusClient
 from tqdm import tqdm
 
 from ..rag.model import DenseModel, DenseModelConfig, SparseModel, SparseModelConfig
 from ..rag.model.dense.multimodal import MultimodalEmbeddings
 from ..type import MultimodalSample
 from ..utils import load_config
+from .backends import get_backend
+from .backends.base import VectorBackend
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class DBConfig:
+    """Configuration for the vector database connection."""
+
+    backend: Literal["milvus", "qdrant"] = "milvus"
     uri: str = "./proc_demo.db"
     name: str = "my_db"
+
+    def __post_init__(self):
+        valid = ("milvus", "qdrant")
+        if self.backend not in valid:
+            raise ValueError(
+                f"Invalid db.backend {self.backend!r}. Valid values: {valid}. "
+                "Make sure you have the required extra installed "
+                "(pip install mmore[qdrant] for the Qdrant backend)."
+            )
 
 
 @dataclass
 class IndexerConfig:
-    """Configuration for the Indexer class. Currently db is local, if you wish to use Milvus standalone please check the Milvus documentation."""
+    """
+    Configuration for the Indexer class.
+
+    The ``db.backend`` field selects the vector storage backend:
+
+    * ``milvus`` (default) — existing behaviour, zero migration required.
+    * ``qdrant`` — ARM64-safe in-process backend; requires
+      ``pip install mmore[qdrant]``.
+    """
 
     dense_model: DenseModelConfig
     sparse_model: SparseModelConfig
@@ -41,11 +70,11 @@ class IndexerConfig:
 
 
 class Indexer:
-    """Handles document chunking, embedding computation, and Milvus storage."""
+    """Handles document chunking, embedding computation, and vector storage."""
 
     dense_model: Embeddings
     sparse_model: BaseSparseEmbedding
-    client: MilvusClient
+    backend: VectorBackend
 
     _DEFAULT_FIELDS = ["id", "text", "dense_embedding", "sparse_embedding"]
 
@@ -53,35 +82,26 @@ class Indexer:
         self,
         dense_model_config: DenseModelConfig,
         sparse_model_config: SparseModelConfig,
-        client: MilvusClient,
+        backend: VectorBackend,
     ):
-        # Load the embedding models
         self.dense_model_config = dense_model_config
         self.dense_model = DenseModel.from_config(dense_model_config)
         self.sparse_model_config = sparse_model_config
         self.sparse_model = SparseModel.from_config(sparse_model_config)
-
-        self.client = client
+        self.backend = backend
 
     @classmethod
-    def from_config(cls, config: str | IndexerConfig):
-        # Load the config if it's a string
+    def from_config(cls, config: str | IndexerConfig) -> "Indexer":
         if isinstance(config, str):
             config_obj = load_config(config, IndexerConfig)
         else:
             config_obj = config
 
-        # Create the milvus client
-        milvus_client = MilvusClient(
-            config_obj.db.uri,
-            db_name=config_obj.db.name,
-            enable_sparse=True,
-        )
-
+        backend = get_backend(config_obj.db)
         return cls(
             dense_model_config=config_obj.dense_model,
             sparse_model_config=config_obj.sparse_model,
-            client=milvus_client,
+            backend=backend,
         )
 
     @classmethod
@@ -92,7 +112,7 @@ class Indexer:
         collection_name: str = "my_docs",
         partition_name: Optional[str] = None,
         batch_size: int = 64,
-    ):
+    ) -> "Indexer":
         indexer = Indexer.from_config(config)
         indexer.index_documents(
             documents,
@@ -109,60 +129,8 @@ class Indexer:
         else:
             return [doc.text.replace("<attachment>", "") for doc in documents]
 
-    def _create_collection_with_schema(self, collection_name: str):
-        """Create Milvus collection with fields for both embeddings."""
-        fields = [
-            FieldSchema(
-                name="id", dtype=DataType.VARCHAR, is_primary=True, max_length=128
-            ),
-            FieldSchema(name="document_id", dtype=DataType.VARCHAR, max_length=128),
-            FieldSchema(name="text", dtype=DataType.VARCHAR, max_length=65535),
-            FieldSchema(
-                name="dense_embedding",
-                dtype=DataType.FLOAT_VECTOR,
-                dim=len(self.dense_model.embed_query("test")),
-            ),
-            FieldSchema(
-                name="sparse_embedding",
-                dtype=DataType.SPARSE_FLOAT_VECTOR,
-            ),
-        ]
-
-        schema = CollectionSchema(fields, enable_dynamic_field=True)
-
-        self.client.create_collection(
-            collection_name=collection_name,
-            schema=schema,
-            index_params=self._create_index(),
-        )
-
-    def _create_index(self):
-        """Create index on the embeddings fields."""
-        index_params = self.client.prepare_index_params()
-
-        logger.info(
-            f"Creating index for dense embeddings with model {self.dense_model_config.model_name}"
-        )
-        index_params.add_index(
-            field_name="dense_embedding",
-            model_name=self.dense_model_config.model_name,
-            is_multimodal=self.dense_model_config.is_multimodal,
-            metric_type="COSINE",
-            index_type="IVF_FLAT",
-            params={"nlist": 128},
-        )
-
-        logger.info(
-            f"Creating index for sparse embeddings with model {self.sparse_model_config.model_name}"
-        )
-        index_params.add_index(
-            field_name="sparse_embedding",
-            model_name=self.sparse_model_config.model_name,
-            is_multimodal=self.sparse_model_config.is_multimodal,
-            metric_type="IP",
-            index_type="SPARSE_INVERTED_INDEX",
-        )
-        return index_params
+    def _dense_dim(self) -> int:
+        return len(self.dense_model.embed_query("test"))
 
     def _index_documents(
         self,
@@ -171,26 +139,20 @@ class Indexer:
         partition_name: Optional[str] = None,
         batch_size: int = 64,
     ) -> int:
-        # Process new documents in batches
         inserted = 0
         for i in tqdm(
             range(0, len(documents), batch_size), desc="Indexing documents..."
         ):
-            # Get the batch
             batch = documents[i : i + batch_size]
 
-            # Compute embeddings
             dense_embeddings = self.dense_model.embed_documents(
                 Indexer._get_texts(batch, self.dense_model_config.is_multimodal)
             )
-            sparse_embeddings: scipy.sparse.coo_array = (
-                self.sparse_model.embed_documents(
-                    Indexer._get_texts(batch, self.sparse_model_config.is_multimodal)
-                )
+            sparse_embeddings = self.sparse_model.embed_documents(
+                Indexer._get_texts(batch, self.sparse_model_config.is_multimodal)
             )
 
-            # Insert the batch
-            data = [
+            rows = [
                 {
                     "id": sample.id,
                     "document_id": sample.document_id,
@@ -202,22 +164,13 @@ class Indexer:
                 for sample, d, s in zip(batch, dense_embeddings, sparse_embeddings)
             ]
 
-            batch_inserted = self.client.insert(
-                data=data,
-                collection_name=collection_name,
-                partition_name=partition_name,
+            inserted += self.backend.insert(
+                name=collection_name,
+                partition=partition_name,
+                rows=rows,
             )
 
-            inserted += batch_inserted["insert_count"]
-
         return inserted
-
-    def _log_collection_stats(self, collection_name: str):
-        logger.info("-" * 50)
-        logger.info("Collection stats (before inserting):")
-        for k, v in self.client.get_collection_stats(collection_name).items():
-            logger.info(f"  - {k}: {v}")
-        logger.info("-" * 50)
 
     def index_documents(
         self,
@@ -226,47 +179,79 @@ class Indexer:
         partition_name: Optional[str] = None,
         batch_size: int = 64,
     ) -> int:
-        # Create collection
-        if not self.client.has_collection(collection_name):
-            logger.info(f"Creating collection {collection_name}")
-            self._create_collection_with_schema(collection_name)
+        if not self.backend.has_collection(collection_name):
+            logger.info("Creating collection %s", collection_name)
+            self.backend.create_collection(
+                name=collection_name,
+                dense_dim=self._dense_dim(),
+                dense_model_config=dataclasses.asdict(self.dense_model_config),
+                sparse_model_config=dataclasses.asdict(self.sparse_model_config),
+            )
         else:
-            logger.info(f"{collection_name} already exists, adding documents to it")
+            logger.info("%s already exists, adding documents to it", collection_name)
 
-        self._log_collection_stats(collection_name)
-
-        # Index documents
         inserted = self._index_documents(
             documents,
             collection_name=collection_name,
             partition_name=partition_name,
             batch_size=batch_size,
         )
-
-        self._log_collection_stats(collection_name)
-
         return inserted
+
+    # Convenience wrappers so run_index_api.py does not need to reach
+    # through indexer.backend directly.
+
+    def close(self) -> None:
+        """Release any resources held by the backend (e.g. Qdrant file lock)."""
+        if hasattr(self.backend, "close"):
+            self.backend.close()
+
+    def flush(self, collection_name: str) -> None:
+        """Persist any buffered writes (delegates to the active backend)."""
+        self.backend.flush(collection_name)
+
+    def delete(self, collection_name: str, filter: str) -> None:
+        """Delete points matching *filter* (delegates to the active backend)."""
+        self.backend.delete(collection_name, filter)
+
+    def query(
+        self,
+        collection_name: str,
+        filter: str,
+        output_fields: List[str],
+        limit: int = 16000,
+    ) -> List[dict]:
+        """Non-vector lookup (delegates to the active backend)."""
+        return self.backend.query(collection_name, filter, output_fields, limit)
 
 
 def get_model_from_index(
-    client: MilvusClient,
-    index_name: Literal["dense_embedding", "sparse_embedding"],
-    collection_name: Optional[str] = None,
+    collection_name: str,
+    backend: VectorBackend,
+    index_name: Literal["dense_embedding", "sparse_embedding"] = "dense_embedding",
 ) -> DenseModelConfig | SparseModelConfig:
-    collection_name = collection_name or cast(List[str], client.list_collections())[0]
+    """
+    Reconstruct a model config from index metadata stored at creation time.
+
+    .. deprecated::
+        Prefer ``backend.describe_models(collection_name)`` directly.
+        This helper exists for backward compatibility.
+    """
+    models = backend.describe_models(collection_name)
     if index_name == "dense_embedding":
-        index_config = client.describe_index(collection_name, index_name)
+        cfg = models["dense"]
         return DenseModelConfig(
-            model_name=index_config["model_name"],
-            is_multimodal=index_config.get("is_multimodal", "False") == "True",
+            model_name=cfg["model_name"],
+            is_multimodal=cfg.get("is_multimodal", False),
         )
     elif index_name == "sparse_embedding":
-        index_config = client.describe_index(collection_name, index_name)
+        cfg = models["sparse"]
         return SparseModelConfig(
-            model_name=index_config["model_name"],
-            is_multimodal=index_config.get("is_multimodal", "False") == "True",
+            model_name=cfg["model_name"],
+            is_multimodal=cfg.get("is_multimodal", False),
         )
     else:
         raise ValueError(
-            f"Invalid index_name: {index_name}. Must be 'dense_embedding' or 'sparse_embedding'."
+            f"Invalid index_name: {index_name!r}. "
+            "Must be 'dense_embedding' or 'sparse_embedding'."
         )

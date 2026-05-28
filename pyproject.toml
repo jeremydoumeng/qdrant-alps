@@ -85,10 +85,24 @@ process = [
 
 index = [
     # Indexing + Retrieval (vector DB, embeddings)
-    "pymilvus[milvus-lite]==2.6.6",
+    # milvus-lite ships x86_64-only wheels; on ARM64 install mmore[qdrant] instead.
+    "pymilvus==2.6.6",
+    "pymilvus[milvus-lite]==2.6.6; platform_machine == 'x86_64'",
     "pymilvus-model>=0.3.2",
     "milvus-model>=0.2.12",
     "langchain-milvus>=0.1.8",
+    "sentence-transformers",
+    "transformers>=4.44",
+    "scipy>=1.8",
+]
+
+qdrant = [
+    # ARM64-safe in-process vector DB backend.
+    # Use instead of (or alongside) mmore[index] on aarch64 clusters.
+    "qdrant-client>=1.10",
+    "langchain-milvus>=0.1.8",   # still needed for BaseSparseEmbedding / SPLADE
+    "pymilvus-model>=0.3.2",
+    "milvus-model>=0.2.12",
     "sentence-transformers",
     "transformers>=4.44",
     "scipy>=1.8",
@@ -143,7 +157,7 @@ websearch = [
     "ddgs>=6.0",
 ]
 
-dev = ["pytest>=8.3.4", "pytest-timeout>=2.3.1", "ruff>=0.4.0", "pyright"]
+dev = ["pytest>=8.3.4", "pytest-timeout>=2.3.1", "ruff>=0.4.0", "pyright", "qdrant-client>=1.10"]
 
 [tool.uv]
 conflicts = [
