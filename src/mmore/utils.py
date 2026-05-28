@@ -34,7 +34,7 @@ def load_config(yaml_dict_or_path: Union[str, Dict, T], config_class: Type[T]) -
     else:
         data = yaml_dict_or_path
 
-    # support $ROOT_IN_DIR, $ROOT_OUT_DIR
+    # we want to support $ROOT_IN_DIR, $ROOT_OUT_DIR
     data = expand_env_vars(data)
 
     return from_dict(config_class, cast(Dict, data))
@@ -47,6 +47,7 @@ class LiteralStringDumper(yaml.SafeDumper):
 
 def str_presenter(dumper, data):
     if "\n" in data or "\r" in data:
+        # Force double-quoted string with literal escapes
         return dumper.represent_scalar("tag:yaml.org,2002:str", data, style='"')
     return dumper.represent_scalar("tag:yaml.org,2002:str", data)
 
@@ -59,100 +60,119 @@ indexers = {}
 retrievers = {}
 
 
-def create_new_indexer(
-    collection_name: str,
-    uri: str,
-    db_name: str,
-    backend: str = "milvus",
-) -> "Indexer":
-    """Create a new indexer with default configuration."""
+def create_new_indexer(collection_name: str, uri: str, db_name: str, backend: str = "milvus") -> "Indexer":
+    """Create a new indexer with default configuration"""
 
     from .index.indexer import DBConfig, Indexer, IndexerConfig
     from .rag.model.dense.base import DenseModelConfig
     from .rag.model.sparse.base import SparseModelConfig
 
     try:
+        # Default model configurations
         dense_config = DenseModelConfig(
             model_name="sentence-transformers/all-MiniLM-L6-v2", is_multimodal=False
         )
+
         sparse_config = SparseModelConfig(model_name="splade", is_multimodal=False)
+
         db_config = DBConfig(backend=backend, uri=uri, name=db_name)
 
+        # Create indexer config
         config = IndexerConfig(
             dense_model=dense_config, sparse_model=sparse_config, db=db_config
         )
 
+        # Create an empty list of documents for initialization
+        empty_docs = []
+
+        # Create indexer from documents (this will create the collection)
         indexer = Indexer.from_documents(
-            config=config, documents=[], collection_name=collection_name
+            config=config, documents=empty_docs, collection_name=collection_name
         )
+
+        # Store in cache
         indexers[collection_name] = indexer
+
         logging.info(
-            "Successfully created new indexer for collection: %s", collection_name
+            f"Successfully created new indexer for collection: {collection_name}"
         )
         return indexer
     except Exception as e:
-        raise Exception(f"Unable to create a new indexer: {e}") from e
+        raise Exception(f"Unable to create a new indexer: {str(e)}")
 
 
-def get_indexer(
-    collection_name: str,
-    uri: str,
-    db_name: str,
-    backend: str = "milvus",
-) -> "Indexer":
-    """Get an existing indexer from cache or load from the collection."""
+def get_indexer(collection_name: str, uri: str, db_name: str) -> "Indexer":
+    """Get an existing indexer in cached Dict or load from the collection"""
 
-    from .index.backends import get_backend
-    from .index.indexer import DBConfig, Indexer
+    from .index.indexer import Indexer, get_model_from_index
+    from .rag.model.dense.base import DenseModelConfig
+    from .rag.model.sparse.base import SparseModelConfig
 
     if collection_name in indexers:
         return indexers[collection_name]
 
     try:
-        db_config = DBConfig(backend=backend, uri=uri, name=db_name)
-        vbackend = get_backend(db_config)
+        from pymilvus import MilvusClient
 
-        collections = vbackend.list_collections()
+        client = MilvusClient(uri=uri, db_name=db_name, enable_sparse=True)
+
+        collections = cast(List[str], client.list_collections())
 
         if collection_name not in collections:
-            return create_new_indexer(collection_name, uri, db_name, backend=backend)
+            return create_new_indexer(collection_name, uri, db_name)
 
-        models = vbackend.describe_models(collection_name)
-
-        from .rag.model.dense.base import DenseModelConfig
-        from .rag.model.sparse.base import SparseModelConfig
-
-        dense_config = DenseModelConfig(
-            model_name=models["dense"]["model_name"],
-            is_multimodal=models["dense"].get("is_multimodal", False),
+        # Get model configs from the collection
+        dense_config = cast(
+            DenseModelConfig,
+            get_model_from_index(client, "dense_embedding", collection_name),
         )
-        sparse_config = SparseModelConfig(
-            model_name=models["sparse"]["model_name"],
-            is_multimodal=models["sparse"].get("is_multimodal", False),
+        sparse_config = cast(
+            SparseModelConfig,
+            get_model_from_index(client, "sparse_embedding", collection_name),
         )
 
+        # Create and store the indexer
         indexer = Indexer(
             dense_model_config=dense_config,
             sparse_model_config=sparse_config,
-            backend=vbackend,
+            client=client,
         )
+
         indexers[collection_name] = indexer
+
         return indexer
     except Exception as e:
         raise Exception(
-            f"Collection '{collection_name}' not found or could not be loaded: {e}"
-        ) from e
+            f"Collection {collection_name} not found or could not be loaded: {str(e)}"
+        )
 
 
 def get_retriever_from_config(config: "RetrieverConfig") -> "Retriever":
-    """Make a retriever from a configuration object."""
+    """
+    Make a retriever from a configuration object (even if a retriever for the same database is already cached).
+
+    Args:
+    config, the configuration object for the retriever
+
+    Returns the corresponding Retriever object.
+    """
+
     from .rag.retriever import Retriever
 
     return Retriever.from_config(config)
 
 
 def get_retriever(uri: str, db_name: str) -> "Retriever":
-    """Get an existing retriever from cache or load from the DB uri."""
+    """
+    Get an existing retriever in cached Dict or load from the DB uri.
+
+    Args:
+    uri, the uri of the database file
+    db_name, the name of the database (ignored if the uri is already associated with the retriever)
+
+    Returns the corresponding Retriever object.
+    """
+
     from .rag.retriever import RetrieverConfig
 
     if uri not in retrievers:
@@ -192,24 +212,31 @@ def process_files_default(
 
     output_path = f"./tmp/{collection_name}"
 
+    # crawling
     crawler_config = CrawlerConfig(
         root_dirs=[temp_dir],
+        # For more efficient processing give only the extensions needed
         supported_extensions=extensions,
         output_path=output_path,
     )
     crawler = Crawler(config=crawler_config)
     crawl_result = crawler.crawl()
 
+    # dispatching the processing
     dispatcher_config = DispatcherConfig(
         output_path=output_path, use_fast_processors=False, extract_images=True
     )
+
     dispatcher = Dispatcher(result=crawl_result, config=dispatcher_config)
     raw_documents = sum(list(dispatcher()), [])
 
+    # post-processing (chunking)
     default_config = {
         "pp_modules": [{"type": "chunker"}],
         "output": {"output_path": output_path},
     }
     config: PPPipelineConfig = load_config(default_config, PPPipelineConfig)
     pipeline = PPPipeline.from_config(config)
-    return pipeline(raw_documents)
+    chunked = pipeline(raw_documents)
+
+    return chunked
