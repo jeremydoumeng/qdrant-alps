@@ -25,6 +25,8 @@ from .rag.retriever import RetrieverConfig
 from .utils import get_indexer, load_config, process_files_default
 
 UPLOAD_DIR: str = "./uploads"
+
+# Create the upload directory if it doesn't exist
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 logging.basicConfig(level=logging.INFO)
@@ -36,12 +38,13 @@ def make_router(config_path: str) -> APIRouter:
 
     config = load_config(config_path, RetrieverConfig)
 
-    DB_URI = config.db.uri or "./proc_demo.db"
-    DB_NAME = config.db.name or "my_db"
-    DB_BACKEND = config.db.backend if hasattr(config.db, "backend") else "milvus"
+    MILVUS_URI = config.db.uri or "./proc_demo.db"
+    MILVUS_DB = config.db.name or "my_db"
+    DB_BACKEND = getattr(config.db, "backend", "milvus")
     COLLECTION_NAME = config.collection_name or "my_docs"
 
-    get_indexer(COLLECTION_NAME, DB_URI, DB_NAME, backend=DB_BACKEND)
+    # Initialize the index database and the processors
+    get_indexer(COLLECTION_NAME, MILVUS_URI, MILVUS_DB, backend=DB_BACKEND)
     register_all_processors(preload=True)
 
     @router.get("/")
@@ -50,6 +53,7 @@ def make_router(config_path: str) -> APIRouter:
             "message": "Indexer API is running (what are you doing here...go catch it!)"
         }
 
+    # SINGLE FILE UPLOAD ENDPOINT
     @router.post("/v1/files", status_code=201, tags=["File Operations"])
     async def upload_file(
         fileId: str = Form(..., description="Unique identifier for the file"),
@@ -62,6 +66,8 @@ def make_router(config_path: str) -> APIRouter:
         - Unique fileId
         """
         try:
+            # Check if file with this ID already exists
+            # pdb.set_trace()
             file_storage_path = FilePath(UPLOAD_DIR) / fileId
             if file_storage_path.exists():
                 raise HTTPException(
@@ -73,6 +79,7 @@ def make_router(config_path: str) -> APIRouter:
                     status_code=422, detail="Provided file should have a filename"
                 )
 
+            # Use a temporary directory for processing so that we only process the incoming docs
             with tempfile.TemporaryDirectory() as temp_dir:
                 temp_file_path = FilePath(temp_dir) / file.filename
                 with temp_file_path.open("wb") as buffer:
@@ -80,9 +87,11 @@ def make_router(config_path: str) -> APIRouter:
 
                 await file.close()
 
+                # Save a permanent copy for later retrieval
                 os.makedirs(os.path.dirname(file_storage_path), exist_ok=True)
                 shutil.copy2(temp_file_path, file_storage_path)
 
+                # Process and index the file
                 file_extension = FilePath(file.filename).suffix.lower()
                 documents = process_files_default(
                     temp_dir, COLLECTION_NAME, [file_extension]
@@ -93,17 +102,16 @@ def make_router(config_path: str) -> APIRouter:
                     doc.document_id = fileId
                     doc.id = doc.id.replace(defDocId, fileId)
 
+                # Get indexer and index the document
                 try:
-                    indexer = get_indexer(
-                        COLLECTION_NAME, DB_URI, DB_NAME, backend=DB_BACKEND
-                    )
+                    indexer = get_indexer(COLLECTION_NAME, MILVUS_URI, MILVUS_DB, backend=DB_BACKEND)
                 except Exception as e:
                     raise HTTPException(status_code=500, detail=str(e))
 
                 indexer.index_documents(
                     documents=documents, collection_name=COLLECTION_NAME
                 )
-                indexer.flush(COLLECTION_NAME)
+                indexer.client.flush(COLLECTION_NAME)
 
                 return {
                     "status": "success",
@@ -126,6 +134,7 @@ def make_router(config_path: str) -> APIRouter:
         """
         try:
             listIds = listIds[0].split(",")
+            # Check if IDs and files match in number
             if len(listIds) != len(files):
                 raise HTTPException(
                     status_code=400,
@@ -142,6 +151,7 @@ def make_router(config_path: str) -> APIRouter:
                             detail=f"File {file_id} does not have a filename",
                         )
 
+                    # Check if file with this ID already exists
                     file_storage_path = FilePath(UPLOAD_DIR) / file_id
                     if file_storage_path.exists():
                         raise HTTPException(
@@ -149,15 +159,20 @@ def make_router(config_path: str) -> APIRouter:
                             detail=f"File with ID {file_id} already exists",
                         )
 
+                    # Save to temp directory
                     file_name = FilePath(temp_dir) / file.filename
                     with file_name.open("wb") as buffer:
                         shutil.copyfileobj(file.file, buffer)
 
+                    # Save a permanent copy
                     shutil.copy2(file_name, file_storage_path)
+
+                    # Close the file
                     await file.close()
 
                 logging.info(f"Files saved to temporary directory: {temp_dir}")
 
+                # Process the documents
                 file_extensions = [
                     FilePath(cast(str, file.filename)).suffix.lower() for file in files
                 ]
@@ -165,6 +180,7 @@ def make_router(config_path: str) -> APIRouter:
                     temp_dir, COLLECTION_NAME, file_extensions
                 )
 
+                # Change the IDs to match the ones from the client
                 modified_documents = []
                 for doc, docId in zip(documents, listIds):
                     defDocId = doc.document_id
@@ -175,16 +191,14 @@ def make_router(config_path: str) -> APIRouter:
                 logging.info("Indexing the files")
 
                 try:
-                    indexer = get_indexer(
-                        COLLECTION_NAME, DB_URI, DB_NAME, backend=DB_BACKEND
-                    )
+                    indexer = get_indexer(COLLECTION_NAME, MILVUS_URI, MILVUS_DB, backend=DB_BACKEND)
                 except Exception as e:
                     raise HTTPException(status_code=500, detail=str(e))
 
                 indexer.index_documents(
                     documents=modified_documents, collection_name=COLLECTION_NAME
                 )
-                indexer.flush(COLLECTION_NAME)
+                indexer.client.flush(COLLECTION_NAME)
 
                 return {
                     "status": "success",
@@ -207,6 +221,7 @@ def make_router(config_path: str) -> APIRouter:
         Replace an existing file with a new version.
         """
         try:
+            # Check if file exists
             file_storage_path = FilePath(UPLOAD_DIR) / fileId
             if not file_storage_path.exists():
                 raise HTTPException(
@@ -219,44 +234,53 @@ def make_router(config_path: str) -> APIRouter:
                 )
 
             with tempfile.TemporaryDirectory() as temp_dir:
+                # Save the file temporarily for processing
                 temp_file_path = FilePath(temp_dir) / file.filename
                 with temp_file_path.open("wb") as buffer:
                     shutil.copyfileobj(file.file, buffer)
 
                 await file.close()
 
+                # Replace the existing file
                 os.remove(file_storage_path)
                 shutil.copy2(temp_file_path, file_storage_path)
 
+                # Process and index the file
                 file_extension = FilePath(file.filename).suffix.lower()
                 documents = process_files_default(
                     temp_dir, COLLECTION_NAME, [file_extension]
                 )
 
+                # Set the custom ID
                 for doc in documents:
                     doc.id = fileId
 
+                # Get indexer and reindex the document
                 try:
-                    indexer = get_indexer(
-                        COLLECTION_NAME, DB_URI, DB_NAME, backend=DB_BACKEND
-                    )
+                    indexer = get_indexer(COLLECTION_NAME, MILVUS_URI, MILVUS_DB, backend=DB_BACKEND)
                 except Exception as e:
                     raise HTTPException(status_code=500, detail=str(e))
 
-                # Delete existing document(s) with this fileId.
+                # First delete the existing document
                 try:
-                    indexer.delete(
-                        COLLECTION_NAME, filter=f"document_id == '{fileId}'"
+                    # Delete existing document with this ID from collection
+                    client = MilvusClient(
+                        uri=MILVUS_URI, db_name=MILVUS_DB, enable_sparse=True
+                    )
+                    client.delete(
+                        collection_name=COLLECTION_NAME,
+                        filter=f"document_id == '{fileId}'",
                     )
                 except Exception as delete_error:
                     logger.warning(
                         f"Error deleting existing document (may not exist): {str(delete_error)}"
                     )
 
+                # Index the new document
                 indexer.index_documents(
                     documents=documents, collection_name=COLLECTION_NAME
                 )
-                indexer.flush(COLLECTION_NAME)
+                indexer.client.flush(COLLECTION_NAME)
 
                 return {
                     "status": "success",
@@ -278,25 +302,31 @@ def make_router(config_path: str) -> APIRouter:
     ):
         """
         Delete a file from the system.
+
         """
         try:
+            # Check if file exists
             file_storage_path = FilePath(UPLOAD_DIR) / fileId
             if not file_storage_path.exists():
                 raise HTTPException(
                     status_code=404, detail=f"File with ID {fileId} not found"
                 )
 
+            # Delete the physical file
             os.remove(file_storage_path)
 
+            # Delete from vector database
             try:
-                indexer = get_indexer(
-                    COLLECTION_NAME, DB_URI, DB_NAME, backend=DB_BACKEND
+                client = MilvusClient(
+                    uri=MILVUS_URI, db_name=MILVUS_DB, enable_sparse=True
                 )
-                indexer.delete(COLLECTION_NAME, filter=f"document_id == '{fileId}'")
-                logger.info(f"Deleted document '{fileId}' from vector store")
+                delete_result = client.delete(
+                    collection_name=COLLECTION_NAME, filter=f"document_id == '{fileId}'"
+                )
+                logger.info(f"Deleted document from vector DB: {delete_result}")
             except Exception as db_error:
                 logger.warning(
-                    f"Error deleting from vector store (continuing): {str(db_error)}"
+                    f"Error deleting from vector DB (continuing): {str(db_error)}"
                 )
 
             return {
@@ -320,18 +350,20 @@ def make_router(config_path: str) -> APIRouter:
         Download a file from the system.
         """
         try:
+            # Check if file exists
             file_storage_path = FilePath(UPLOAD_DIR) / fileId
             if not file_storage_path.exists():
                 raise HTTPException(
                     status_code=404, detail=f"File with ID {fileId} not found"
                 )
 
+            # Retrieve the filename from metadata
             try:
-                indexer = get_indexer(
-                    COLLECTION_NAME, DB_URI, DB_NAME, backend=DB_BACKEND
+                client = MilvusClient(
+                    uri=MILVUS_URI, db_name=MILVUS_DB, enable_sparse=True
                 )
-                file_paths = indexer.query(
-                    COLLECTION_NAME,
+                file_paths = client.query(
+                    collection_name=COLLECTION_NAME,
                     filter=f"document_id == '{fileId}'",
                     output_fields=["file_path"],
                 )
@@ -341,14 +373,16 @@ def make_router(config_path: str) -> APIRouter:
                         f"Document of id {fileId} not found in the database"
                     )
 
+                # all the elements with the same id refer to the same file so they have the same path
                 file_path: str = file_paths[0]["file_path"]
                 filename = file_path.split("/")[-1]
             except Exception as db_error:
                 logger.warning(
-                    f"Error querying vector store (continuing): {str(db_error)}"
+                    f"Error deleting from vector DB (continuing): {str(db_error)}"
                 )
                 raise db_error
 
+            # Return the file
             return FileResponse(
                 path=file_storage_path,
                 filename=filename,
@@ -367,8 +401,10 @@ def make_router(config_path: str) -> APIRouter:
 
 def run_api(config_file: str, host: str, port: int):
     router = make_router(config_file)
+
     app = FastAPI(title="Indexer API")
     app.include_router(router)
+
     uvicorn.run(app, host=host, port=port)
 
 
