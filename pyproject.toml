@@ -86,8 +86,8 @@ process = [
 index = [
     # Indexing + Retrieval (vector DB, embeddings)
     # milvus-lite ships x86_64-only wheels; on ARM64 install mmore[qdrant] instead.
-    "pymilvus==2.6.6",
-    "pymilvus[milvus-lite]==2.6.6; platform_machine == 'x86_64'",
+    "pymilvus==3.0.1",
+    "pymilvus[milvus-lite]==3.0.1; platform_machine == 'x86_64'",
     "pymilvus-model>=0.3.2",
     "milvus-model>=0.2.12",
     "langchain-milvus>=0.1.8",
